@@ -2828,6 +2828,7 @@ impl GrammarCompiler {
             .zip(delimited.reasoning_close.as_deref());
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
+        let lark_answer = matches!(answer_constraint, Some(AnswerConstraint::Lark(_)));
         let has_structured_answer = self.prepare_answer_subgrammar(
             answer_constraint,
             false,
@@ -2958,10 +2959,13 @@ impl GrammarCompiler {
         }
         let ending = if plan.require_call {
             "tools"
+        } else if lark_answer {
+            // The call opener ends Lark text. A call alone need not match the answer grammar.
+            "(answer tools? | tools)"
         } else if has_structured_answer {
             "(answer | tools)"
         } else {
-            // Plain text may be empty or introduce a call. A structured answer is terminal.
+            // Plain text can be empty or introduce a call.
             "answer tools?"
         };
         match delimited.start {
@@ -7948,11 +7952,11 @@ eof_line: \"*** End of File\" LF
             message_close: None,
         };
         let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
-        let compile = |require_call: bool, single_call: bool| {
+        let compile_with = |answer, constraint, require_call: bool, single_call: bool| {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "weather".into(),
-                    constraint: ToolConstraint::StrictSchema(&schema),
+                    constraint,
                 }],
                 syntax: Some((ToolParserKind::DelimitedArgsJson, 0, String::new())),
                 dsml_token: None,
@@ -7961,9 +7965,11 @@ eof_line: \"*** End of File\" LF
                 single_call,
             };
             compiler
-                .compile_presented_strict_tools(None, Some(&envelope), &plan, None)
+                .compile_presented_strict_tools(answer, Some(&envelope), &plan, None)
                 .unwrap()
         };
+        let strict = || ToolConstraint::StrictSchema(&schema);
+        let compile = |required, single| compile_with(None, strict(), required, single);
         let accepts = |mut g: RequestGrammar, tokens: &[u32]| {
             tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
         };
@@ -8004,6 +8010,59 @@ eof_line: \"*** End of File\" LF
         assert!(!accepts(compile(true, true), &prefaced));
         prefaced.extend_from_slice(&valid_call);
         assert!(!accepts(compile(false, true), &prefaced));
+
+        // A call can stand alone even when the Lark grammar requires nonempty text.
+        let lark = || Some(AnswerConstraint::Lark(r#"start: "Checking now.""#));
+        let auto = || compile_with(lark(), strict(), false, true);
+        let text = bytes("Checking now.");
+        let followed_by = |call: &[u32]| [text.as_slice(), call].concat();
+        assert!(accepts(auto(), &text));
+        assert!(accepts(auto(), &valid_call));
+        assert!(accepts(auto(), &followed_by(&valid_call)));
+        assert!(!accepts(
+            auto(),
+            &[bytes("Wrong."), valid_call.clone()].concat()
+        ));
+        assert!(!accepts(auto(), &followed_by(&invalid_call)));
+        assert!(!accepts(auto(), &followed_by(&two_calls)));
+        assert!(accepts(
+            compile_with(lark(), strict(), false, false),
+            &followed_by(&two_calls)
+        ));
+        assert!(!accepts(
+            compile_with(lark(), strict(), true, true),
+            &followed_by(&valid_call)
+        ));
+
+        // JSON answers remain terminal.
+        let json_answer =
+            || compile_with(Some(AnswerConstraint::JsonObject), strict(), false, true);
+        assert!(accepts(json_answer(), &bytes("{}")));
+        assert!(!accepts(
+            json_answer(),
+            &[bytes("{}"), valid_call.clone()].concat()
+        ));
+
+        // Custom tools use the same envelope and retain their input constraint.
+        let regex = || ToolConstraint::CustomGrammar {
+            syntax: "regex",
+            source: "Paris",
+        };
+        let custom = |city: &str| {
+            let mut call = vec![tool_calls];
+            call.extend(bytes("weather"));
+            call.push(args);
+            call.extend(bytes(&format!(r#"{{"input":"{city}"}}"#)));
+            followed_by(&call)
+        };
+        assert!(accepts(
+            compile_with(lark(), regex(), false, true),
+            &custom("Paris")
+        ));
+        assert!(!accepts(
+            compile_with(lark(), regex(), false, true),
+            &custom("Rome")
+        ));
     }
 
     const EXEC_LARK: &str = r"start: /[\s\S]+/";

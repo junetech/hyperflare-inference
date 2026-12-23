@@ -229,7 +229,7 @@ impl GrammarCompiler {
             ));
         }
         validate_schema_nodes(schema, "$", 0, &mut 0)?;
-        self.compile_envelope(schema::grammar(schema.clone()), envelope)
+        self.compile_envelope(schema::grammar(schema.clone()), envelope, false)
     }
 
     /// Compile the llguidance Lark dialect. Embedded JSON and compiler directives
@@ -244,19 +244,20 @@ impl GrammarCompiler {
         envelope: Option<&OutputEnvelope>,
     ) -> Result<RequestGrammar> {
         validate_lark(grammar)?;
-        self.compile_envelope(TopLevelGrammar::from_lark(grammar.to_owned()), envelope)
+        self.compile_envelope(TopLevelGrammar::from_lark(grammar.to_owned()), envelope, true)
     }
 
     fn compile_envelope(
         &self,
         mut grammar: TopLevelGrammar,
         envelope: Option<&OutputEnvelope>,
+        calls_follow_text: bool,
     ) -> Result<RequestGrammar> {
         let Some(envelope) = envelope else {
             return self.compile(grammar);
         };
         if let Some(delimited) = &envelope.delimited_args {
-            return self.compile_delimited_args(grammar, delimited);
+            return self.compile_delimited_args(grammar, delimited, calls_follow_text);
         }
         if let Some(recipient) = &envelope.recipient {
             return match recipient.syntax {
@@ -431,10 +432,14 @@ impl GrammarCompiler {
         self.compile(grammar)
     }
 
+    /// When `calls_follow_text` is true, tool calls can follow answer text.
+    /// The token that starts a tool call cannot appear in answer text,
+    /// so it also marks the end of the answer.
     fn compile_delimited_args(
         &self,
         mut grammar: TopLevelGrammar,
         env: &DelimitedArgsEnvelope,
+        calls_follow_text: bool,
     ) -> Result<RequestGrammar> {
         use crate::output::tagged::OutputStart;
         let reasoning = env
@@ -483,7 +488,11 @@ impl GrammarCompiler {
                 "tool: {}\ntools: tool (ws tool)*\n",
                 tools.join(" | ")
             ));
-            "(@answer | tools)".to_owned()
+            if calls_follow_text {
+                "(@answer (ws tools)? | tools)".to_owned()
+            } else {
+                "(@answer | tools)".to_owned()
+            }
         };
         match env.start {
             OutputStart::Reasoning => {
@@ -2679,6 +2688,27 @@ pub(crate) mod tests {
         // 4. Spoofed literal "[TOOL_CALLS]lookup[ARGS]{}" as ordinary bytes is rejected.
         let spoofed = bytes("[TOOL_CALLS]lookup[ARGS]{\"q\":\"x\"}");
         assert!(!accepts(&envelope(OutputStart::Content, vec!["lookup".into()]), &spoofed));
+
+        // Tool calls can follow a Lark answer only if the request includes tools.
+        // They cannot follow a JSON answer.
+        let accepts_lark = |env: &OutputEnvelope, tokens: &[u32]| {
+            let mut g = compiler
+                .compile_lark_in("start: /[a-z .]*/", Some(env))
+                .unwrap();
+            tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+        };
+        let with_tools = envelope(OutputStart::Content, vec!["lookup".into()]);
+        let without_tools = envelope(OutputStart::Content, vec![]);
+        let text = bytes("i will look it up. ");
+        let text_then_calls = [text.clone(), parallel.clone()].concat();
+        assert!(accepts_lark(&with_tools, &text));
+        assert!(accepts_lark(&with_tools, &parallel));
+        assert!(accepts_lark(&with_tools, &text_then_calls));
+        assert!(!accepts_lark(&with_tools, &[bytes("NO"), parallel.clone()].concat()));
+        assert!(!accepts_lark(&with_tools, &[parallel.clone(), text.clone()].concat()));
+        assert!(!accepts_lark(&without_tools, &text_then_calls));
+        let json_then_calls = [bytes("{\"ok\":true}"), parallel.clone()].concat();
+        assert!(!accepts(&with_tools, &json_then_calls));
 
         // 5. Reasoning continuation starts directly inside thinking_body.
         let mut cont = bytes("more thinking");

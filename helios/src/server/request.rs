@@ -296,7 +296,10 @@ fn prepare_inference_inner(
         object.insert("max_tokens".into(), limit.into());
     }
     let object = &object;
-    let structured = opts.constraint.is_some();
+    let structured = answer_is_verbatim(
+        opts.constraint.as_ref(),
+        config.contract.frontend.tools.as_ref().map(|tools| tools.kind),
+    );
     if let super::inference::Input::Conversation(messages) = &request.input {
         validate_media_parts(messages, processor)?;
     }
@@ -1210,6 +1213,23 @@ fn output_limit(
     Ok(max_new_tokens)
 }
 
+/// Return whether the parser treats all output after the first answer byte as text.
+/// With `DELIMITED_ARGS_JSON`, tool calls can follow a Lark answer, so the parser
+/// must still recognize the token that starts a tool call.
+fn answer_is_verbatim(
+    constraint: Option<&super::inference::Constraint>,
+    tools: Option<crate::model::contract::ToolParserKind>,
+) -> bool {
+    use super::inference::Constraint;
+    match constraint {
+        None => false,
+        Some(Constraint::Lark(_)) => {
+            tools != Some(crate::model::contract::ToolParserKind::DelimitedArgsJson)
+        }
+        Some(Constraint::JsonObject | Constraint::Json(_)) => true,
+    }
+}
+
 fn requests_continuation(value: Option<&Value>) -> bool {
     value.is_some_and(|value| {
         value == &Value::Bool(true) || value.as_str().is_some_and(|field| !field.is_empty())
@@ -1358,6 +1378,21 @@ fn integer(object: &Map<String, Value>, name: &str, default: u64) -> Result<u64>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::inference::Constraint;
+
+    #[test]
+    fn only_delimited_args_lark_answers_keep_parsing_calls() {
+        use crate::model::contract::ToolParserKind::{DelimitedArgsJson, QwenCoder};
+        let lark = Constraint::Lark("start: /a+/".into());
+        for tools in [None, Some(QwenCoder), Some(DelimitedArgsJson)] {
+            assert!(!answer_is_verbatim(None, tools));
+            assert!(answer_is_verbatim(Some(&Constraint::JsonObject), tools));
+            assert_eq!(
+                answer_is_verbatim(Some(&lark), tools),
+                tools != Some(DelimitedArgsJson)
+            );
+        }
+    }
 
     fn png_data_url(width: u32, height: u32) -> String {
         let mut info = png::Info::with_size(width, height);
